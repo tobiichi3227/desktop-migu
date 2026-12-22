@@ -9,12 +9,13 @@ use std::f32::consts::TAU;
 
 pub struct Direction {
     head: f32,
+    head_turn: Quat,
     chest: f32,
     arms: f32,
     tails: f32,
     feet: f32,
     pivot: f32,
-    yaw: f32,
+    yaw_sin: f32,
 }
 fn profile(angle: f32, keys: [f32; 5]) -> f32 {
     let k = angle.abs() * 4. / std::f32::consts::PI;
@@ -48,8 +49,11 @@ impl Direction {
         let k = (0.24 + 0.76 * rest) * Vec3::new(view.x, 0., view.z).length();
         let spread = profile(yaw, [0.018, 0.021, 0.061, 0.034, 0.052]);
         let travel = if b.act.travels() { 1. } else { 0. };
+        let head_angle =
+            -hy.signum() * profile(hy, [0., 0.093, 0.31, 0.042, 0.]) * k * head_amt * conceal;
         Self {
-            head: -hy.signum() * profile(hy, [0., 0.093, 0.31, 0.042, 0.]) * k * head_amt * conceal,
+            head: head_angle,
+            head_turn: y(head_angle),
             chest: -yaw.signum()
                 * profile(yaw, [0., 0.041, 0.116, 0.044, 0.])
                 * k
@@ -59,7 +63,7 @@ impl Direction {
             tails: spread * (1. + hands * 0.4),
             feet: feet * travel * 0.046,
             pivot: head.w_axis.y,
-            yaw,
+            yaw_sin: yaw.sin(),
         }
     }
     pub fn apply(&self, p: Vec3) -> Vec3 {
@@ -68,11 +72,17 @@ impl Direction {
         let h = p.y - self.pivot;
         let head = ease(h, -0.048, 0.185);
         let chest = ease(h / BODY_SCALE, -0.48, -0.22);
-        let angle = self.chest * chest * (1. - head) + self.head * head;
-        let mut v = y(angle) * p;
+        // Vertices above the blend share one rotation. Below it, an
+        // untwisted vertex can skip the quaternion entirely.
+        let mut v = if head == 1. {
+            self.head_turn * p
+        } else {
+            let angle = self.chest * chest * (1. - head) + self.head * head;
+            if angle == 0. { p } else { y(angle) * p }
+        };
         let ends = ease(p.x.abs(), 0.32, 0.65);
         v.x += p.x.signum() * self.tails * ends * (1. - ease(h, 0.12, 0.66));
-        v.z += p.x * self.arms * chest * (1. - head) * self.yaw.sin();
+        v.z += p.x * self.arms * chest * (1. - head) * self.yaw_sin;
         v
     }
     pub fn stage_mesh(&self, r: &Rig, points: &mut [Vec3]) {

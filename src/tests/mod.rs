@@ -1256,7 +1256,7 @@ fn middle_grip_leaves_the_tip_free_and_handles_cancel() {
             p.step(r);
             check(&p);
             assert_eq!(p.brain.act, Hold);
-            c.refresh(r, &p.drawing.points);
+            c.refresh(&p.drawing.points);
             assert!(c.tail_clear(r, &p.drawing.points, 5));
         }
     }
@@ -1315,7 +1315,7 @@ fn sweeping_a_tail_across_the_face_stays_inside_the_window() {
             p.advance(r, 1. / 72., t);
             assert_eq!(p.brain.hold.unwrap().part, part);
             check(&p);
-            c.refresh(r, &p.drawing.points);
+            c.refresh(&p.drawing.points);
             assert!(
                 c.tail_clear(r, &p.drawing.points, part),
                 "view {i}, sample {j}, part {part}"
@@ -2501,7 +2501,7 @@ fn localized_sleeve_pressure_preserves_the_leg_and_releases_the_pleats() {
                 distance[0] > 0.01 && distance[1] < 0.005,
                 "{act:?} {distance:?}"
             );
-            contacts.refresh(r, &mesh);
+            contacts.refresh(&mesh);
             for k in LEGS.into_iter().chain(BOOTS).chain(SLEEVES) {
                 assert!(!contacts.overlaps(r, &mesh, SKIRT, k), "{act:?} {k}");
                 if !SLEEVES.contains(&k) {

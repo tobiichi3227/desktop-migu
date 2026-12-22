@@ -502,7 +502,7 @@ impl Tail {
         }
         if min < 1. {
             self.skin(&valid, &mut d.points[range]);
-            contacts.refit_tail(r, &d.points, self.part);
+            contacts.refresh_tail(&d.points, self.part);
         }
         self.shown = valid;
     }
@@ -565,7 +565,7 @@ impl Tails {
             * (Vec3::NEG_Y * GRAVITY - b.spin.acceleration.clamp_length_max(16.).extend(0.) * 0.35)
                 .normalize();
         let budget = y + (cursor.y + floor - y).max(0.) * 0.72;
-        contacts.refresh(r, points);
+        contacts.refresh(points);
         let mut best = tail.rest;
         let mut lo = 0.;
         // The pointer passes the floor twice per turn. Once the panel
@@ -622,7 +622,7 @@ impl Tails {
             }
         }
         self.body_bounds = (lo, hi);
-        contacts.refresh(r, &d.points);
+        contacts.refresh(&d.points);
         for tail in &mut self.sides {
             if b.hold.is_some_and(|h| h.part == tail.part) {
                 let shift = project(tail.joints[0]) - tail.shown[0];
@@ -655,6 +655,9 @@ impl Tails {
                 tail.initialized = true;
                 tail.pos = tail.rest;
                 tail.shown = tail.rest;
+                if bottom < 0. {
+                    contacts.refresh_tail(&d.points, tail.part);
+                }
                 continue;
             }
             let grip = b

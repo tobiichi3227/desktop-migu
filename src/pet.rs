@@ -174,6 +174,7 @@ impl Pet {
         self.pointer.relocate(by);
         self.drawing.relocate(by);
         self.live.relocate(by);
+        self.contacts.refresh(&self.live.points);
         for capsule in &mut self.live_capsules {
             capsule.relocate(offset);
         }

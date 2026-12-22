@@ -1,7 +1,7 @@
 //! Refit triangle trees on the final mesh. Excludes sewn seams (for example
 //! the neck and the vest) which are intentionally embedded in each other.
 use crate::rig::*;
-use glam::Vec3;
+use glam::{Vec3, Vec3A};
 use std::ops::Range;
 
 // The sleeve presses the skirt against the leg. Use a curved contact patch
@@ -87,25 +87,27 @@ pub fn dress(r: &Rig, p: &mut [Vec3], seated: f32) {
 
 #[derive(Clone, Copy)]
 struct Bounds {
-    lo: Vec3,
-    hi: Vec3,
+    lo: Vec3A,
+    hi: Vec3A,
 }
 impl Bounds {
     fn empty() -> Self {
         Self {
-            lo: Vec3::splat(f32::MAX),
-            hi: Vec3::splat(f32::MIN),
+            lo: Vec3A::splat(f32::MAX),
+            hi: Vec3A::splat(f32::MIN),
         }
     }
     fn around([a, b, c]: [Vec3; 3]) -> Self {
         // Rounding must never hide a touch that the exact test would find.
-        let slack = Vec3::splat(1e-5);
+        let [a, b, c] = [a, b, c].map(Vec3A::from);
+        let slack = Vec3A::splat(1e-5);
         Self {
             lo: a.min(b).min(c) - slack,
             hi: a.max(b).max(c) + slack,
         }
     }
     fn point(&mut self, p: Vec3) {
+        let p = Vec3A::from(p);
         self.lo = self.lo.min(p);
         self.hi = self.hi.max(p);
     }
@@ -116,7 +118,7 @@ impl Bounds {
         }
     }
     fn overlaps(self, other: Self) -> bool {
-        self.lo.cmple(other.hi).all() && other.lo.cmple(self.hi).all()
+        (self.lo.cmple(other.hi) & other.lo.cmple(self.hi)).all()
     }
 }
 struct Branch {
@@ -124,16 +126,27 @@ struct Branch {
     group: Range<usize>,
     first: usize,
     second: usize,
+    vertices: Range<usize>,
 }
+const LEAF_TRIANGLES: usize = 7;
+
 struct Tree {
     nodes: Vec<Branch>,
     tris: Vec<usize>,
+    vertices: Vec<u32>,
+    part: Range<usize>,
+    bounds: Bounds,
+    fitted: bool,
 }
 impl Tree {
     fn build(r: &Rig, part: usize) -> Self {
         let mut tree = Self {
             nodes: vec![],
             tris: r.parts[part].indices.clone().step_by(3).collect(),
+            vertices: vec![],
+            part: r.parts[part].vertices.clone(),
+            bounds: Bounds::empty(),
+            fitted: false,
         };
         tree.split(r, 0..tree.tris.len());
         tree
@@ -145,8 +158,9 @@ impl Tree {
             group: range.clone(),
             first: 0,
             second: 0,
+            vertices: 0..0,
         });
-        if range.len() > 7 {
+        if range.len() > LEAF_TRIANGLES {
             let center = |i: usize| {
                 r.indices[i..i + 3]
                     .iter()
@@ -163,18 +177,44 @@ impl Tree {
                 .select_nth_unstable_by(mid, |&a, &b| center(a)[axis].total_cmp(&center(b)[axis]));
             self.nodes[k].first = self.split(r, range.start..range.start + mid);
             self.nodes[k].second = self.split(r, range.start + mid..range.end);
+        } else {
+            // Adjacent triangles share vertices. Gather them once for every
+            // refit, keeping the triangles for the exact intersection tests.
+            let mut vertices = [0; 3 * LEAF_TRIANGLES];
+            let vertices = &mut vertices[..range.len() * 3];
+            for (dst, &tri) in vertices.chunks_exact_mut(3).zip(&self.tris[range]) {
+                dst.copy_from_slice(&r.indices[tri..tri + 3]);
+            }
+            vertices.sort_unstable();
+            let start = self.vertices.len();
+            self.vertices.extend(vertices.first().copied());
+            for pair in vertices.windows(2) {
+                if pair[0] != pair[1] {
+                    self.vertices.push(pair[1]);
+                }
+            }
+            self.nodes[k].vertices = start..self.vertices.len();
         }
         k
     }
-    fn refit(&mut self, r: &Rig, p: &[Vec3]) {
+    fn refresh(&mut self, p: &[Vec3]) {
+        let mut bounds = Bounds::empty();
+        for &point in &p[self.part.clone()] {
+            bounds.point(point);
+        }
+        self.bounds = bounds;
+        self.fitted = false;
+    }
+    fn fit(&mut self, p: &[Vec3]) {
+        if self.fitted {
+            return;
+        }
         for i in (0..self.nodes.len()).rev() {
             let node = &self.nodes[i];
             self.nodes[i].bounds = if node.first == 0 {
                 let mut bounds = Bounds::empty();
-                for &t in &self.tris[node.group.clone()] {
-                    for a in r.triangle(p, t) {
-                        bounds.point(a);
-                    }
+                for &vertex in &self.vertices[node.vertices.clone()] {
+                    bounds.point(p[vertex as usize]);
                 }
                 bounds
             } else {
@@ -183,6 +223,7 @@ impl Tree {
                     .union(self.nodes[node.second].bounds)
             };
         }
+        self.fitted = true;
     }
 }
 fn pierced(s: Vec3, e: Vec3, [a, b, c]: [Vec3; 3]) -> bool {
@@ -243,15 +284,22 @@ impl Contacts {
         pairs.extend([(19, 20), (14, 15), (16, 17)]);
         Self { trees, pairs }
     }
-    pub fn refresh(&mut self, r: &Rig, p: &[Vec3]) {
+    pub fn refresh(&mut self, p: &[Vec3]) {
         for (i, tree) in self.trees.iter_mut().enumerate() {
             if ![SKIN, 9, 10].contains(&i) {
-                tree.refit(r, p);
+                tree.refresh(p);
             }
         }
     }
-    pub fn overlaps(&self, r: &Rig, p: &[Vec3], a: usize, b: usize) -> bool {
-        let (u, v) = (&self.trees[a], &self.trees[b]);
+    pub fn overlaps(&mut self, r: &Rig, p: &[Vec3], a: usize, b: usize) -> bool {
+        let [u, v] = self.trees.get_disjoint_mut([a, b]).unwrap();
+        // Most parts stay apart. Fit their triangle trees only when a
+        // candidate pair's whole-part boxes overlap.
+        if !u.bounds.overlaps(v.bounds) {
+            return false;
+        }
+        u.fit(p);
+        v.fit(p);
         let mut stack = [(0usize, 0usize); 64];
         let mut len = 1;
         while len > 0 {
@@ -270,6 +318,7 @@ impl Contacts {
                 stack[len + 1] = (i, t.second);
                 len += 2;
             } else {
+                let mut right_triangles = None;
                 for &left in &u.tris[s.group.clone()] {
                     // The two ends of the ribbon are stitched into the waistband.
                     if a == WAIST_RIBBON && b == SKIRT {
@@ -298,9 +347,18 @@ impl Contacts {
                     if !near.overlaps(t.bounds) {
                         continue;
                     }
-                    for &right in &v.tris[t.group.clone()] {
-                        let bb = r.triangle(p, right);
-                        if near.overlaps(Bounds::around(bb)) && crosses(aa, bb) {
+                    // Load the second leaf only if a triangle reaches it,
+                    // then reuse its padded boxes for the rest of this pair.
+                    let right_triangles = right_triangles.get_or_insert_with(|| {
+                        let mut triangles = [([Vec3::ZERO; 3], Bounds::empty()); LEAF_TRIANGLES];
+                        for (entry, &right) in triangles.iter_mut().zip(&v.tris[t.group.clone()]) {
+                            let bb = r.triangle(p, right);
+                            *entry = (bb, Bounds::around(bb));
+                        }
+                        triangles
+                    });
+                    for &(bb, bounds) in &right_triangles[..t.group.len()] {
+                        if near.overlaps(bounds) && crosses(aa, bb) {
                             return true;
                         }
                     }
@@ -309,11 +367,11 @@ impl Contacts {
         }
         false
     }
-    pub fn refit_tail(&mut self, r: &Rig, p: &[Vec3], tail: usize) {
-        self.trees[tail].refit(r, p);
+    pub fn refresh_tail(&mut self, p: &[Vec3], tail: usize) {
+        self.trees[tail].refresh(p);
     }
     pub fn tail_clear(&mut self, r: &Rig, p: &[Vec3], tail: usize) -> bool {
-        self.refit_tail(r, p, tail);
+        self.refresh_tail(p, tail);
         // A user can pull a loose tail across to the opposite side.
         // Check both sleeves and both legs even in a three-quarter view.
         !(0..r.parts.len()).any(|other| {
@@ -321,12 +379,15 @@ impl Contacts {
         })
     }
     pub fn conflicts(&mut self, r: &Rig, p: &[Vec3]) -> Vec<(usize, usize)> {
-        self.refresh(r, p);
-        self.pairs
-            .iter()
-            .copied()
-            .filter(|&(a, b)| self.overlaps(r, p, a, b))
-            .collect()
+        self.refresh(p);
+        let mut bad = Vec::new();
+        for i in 0..self.pairs.len() {
+            let (a, b) = self.pairs[i];
+            if self.overlaps(r, p, a, b) {
+                bad.push((a, b));
+            }
+        }
+        bad
     }
     pub fn posed_conflicts(&mut self, r: &Rig, p: &[Vec3]) -> Vec<(usize, usize)> {
         let mut bad = self.conflicts(r, p);
