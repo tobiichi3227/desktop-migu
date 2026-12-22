@@ -9,6 +9,11 @@ use glam::Vec2;
 
 pub const SHAKE_SPEED: f32 = 3.15;
 
+pub fn near(b: &Brain, p: Vec2) -> bool {
+    let local = p - Vec2::new(b.x, b.y);
+    local.x.abs() < 1.4 && (-0.1..2.2).contains(&local.y)
+}
+
 #[derive(PartialEq, Copy, Clone, Debug)]
 enum Mode {
     Pending,
@@ -348,12 +353,7 @@ impl Gesture {
         if matches!(b.act, Action::Hang | Action::Hold | Action::Drop) {
             return;
         }
-        let local = p - Vec2::new(b.x, b.y);
-        let hit = if local.x.abs() < 1.4 && (-0.1..2.2).contains(&local.y) {
-            drawing.pick(r, p)
-        } else {
-            None
-        };
+        let hit = if near(b, p) { drawing.pick(r, p) } else { None };
         if let Some(h) = hit {
             self.swing = Swing::default();
             if hair(h.part) || TAILS.contains(&h.part) {

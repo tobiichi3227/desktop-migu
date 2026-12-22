@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod ambient;
 pub(super) mod capture;
 mod following;
 mod review;

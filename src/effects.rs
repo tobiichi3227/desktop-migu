@@ -44,7 +44,7 @@ impl Effects {
         self.cue.play(s, volume, pitch);
         self.age = 0;
     }
-    pub fn tick(&mut self, b: &Brain, r: &Rig, drawing: &mut Drawing, chatter: bool) {
+    pub fn tick(&mut self, b: &Brain, chatter: bool) {
         self.age = self.age.saturating_add(1);
         if self.age >= 4 {
             self.cue.expire();
@@ -316,6 +316,5 @@ impl Effects {
             Cry if at(0.20) => self.sound(S::Sulk, 0.48, 1.16),
             _ => {}
         }
-        self.art.paint(r, drawing, b);
     }
 }

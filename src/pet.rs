@@ -1,3 +1,7 @@
+#[cfg(target_os = "linux")]
+#[path = "ambient.rs"]
+pub mod ambient;
+
 use crate::{
     acting::{Acting, Animator},
     brain::{Action::*, Brain, DT, beat, ease},
@@ -13,6 +17,10 @@ use glam::{Mat4, Vec2, Vec3};
 
 pub struct Pet {
     pub brain: Brain,
+    #[cfg(target_os = "linux")]
+    playback: Option<ambient::Playback>,
+    #[cfg(target_os = "linux")]
+    pub cached: Option<ambient::Frame>,
     pub voice: Voice,
     pub effects: crate::effects::Effects,
     pub pointer: Gesture,
@@ -46,6 +54,10 @@ impl Pet {
     pub fn new(r: &Rig, seed: u64, limits: Vec2) -> Self {
         let mut p = Self {
             brain: Brain::new(seed, limits),
+            #[cfg(target_os = "linux")]
+            playback: None,
+            #[cfg(target_os = "linux")]
+            cached: None,
             voice: Voice::new(seed),
             effects: Default::default(),
             pointer: Gesture::default(),
@@ -76,8 +88,29 @@ impl Pet {
     pub fn physics_drawing(&self) -> &Drawing {
         &self.live
     }
+    #[cfg(target_os = "linux")]
+    pub fn enable_playback(&mut self, r: &Rig, enabled: bool) {
+        if enabled {
+            self.playback.get_or_insert_default();
+        } else {
+            self.playback = None;
+            if self.cached.is_some() {
+                self.pose(r);
+            }
+        }
+    }
+    pub fn playing_cached(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.cached.is_some();
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
     /// Process every input, but only expose the result on the drawing clock.
     pub fn moved(&mut self, r: &Rig, q: Vec2, t: f32) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.cached.is_some() && crate::gesture::near(&self.brain, q) {
+            self.enable_playback(r, false);
+        }
         let b = &mut self.brain;
         let d = &mut self.live;
         self.pointer.moved(q, t, b, r, &self.drawing);
@@ -148,6 +181,8 @@ impl Pet {
     }
     pub fn button(&mut self, r: &Rig, down: bool, t: f32) {
         if down {
+            #[cfg(target_os = "linux")]
+            self.enable_playback(r, false);
             let hit = self.brain.pointer.and_then(|q| self.drawing.pick(r, q));
             self.pointer.press(t, &mut self.brain, hit, 0.);
         } else {
@@ -251,7 +286,7 @@ impl Pet {
         if dt <= 0. {
             return;
         }
-        if self.brain.act == Drop && !self.brain.manual {
+        if self.brain.act == Drop && !self.brain.manual && !self.playing_cached() {
             let origin = self.live.screen_point(self.posed_origin);
             self.fall_base.get_or_insert(origin.y - self.brain.y);
         } else {
@@ -285,7 +320,7 @@ impl Pet {
             d.shift = confine(d.shift, a, z, b.limits);
         }
     }
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub fn step(&mut self, r: &Rig) {
         self.motion(DT - self.bank);
         self.draw_step(r, SUBSTEPS - self.simulated);
@@ -296,19 +331,29 @@ impl Pet {
         self.brain.tick();
         self.voice.tick(&self.brain);
         self.frame += 1;
-        self.sample(r);
-        self.simulate(r, steps);
-        self.publish();
-        self.effects.tick(
-            &self.brain,
-            r,
-            &mut self.drawing,
-            self.voice.chatter || self.voice.requested_hop,
-        );
+        self.effects
+            .tick(&self.brain, self.voice.chatter || self.voice.requested_hop);
+        // The recorded pose includes the doodles. Keep the clocks above live
+        // and retain a recent blend source in case a gesture interrupts it.
+        #[cfg(target_os = "linux")]
+        if !self.active_physics()
+            && let Some(player) = &mut self.playback
+            && let Some(frame) = player.frame(&self.brain)
+        {
+            self.cached = Some(frame);
+            if self.frame.is_multiple_of(8) {
+                self.sample(r);
+            }
+            return;
+        }
+        self.pose_steps(r, steps);
     }
     pub fn pose(&mut self, r: &Rig) {
+        self.pose_steps(r, SUBSTEPS);
+    }
+    fn pose_steps(&mut self, r: &Rig, steps: usize) {
         self.sample(r);
-        self.simulate(r, SUBSTEPS);
+        self.simulate(r, steps);
         self.publish();
         self.effects.reposition(&self.brain, r, &mut self.drawing);
     }
@@ -325,6 +370,13 @@ impl Pet {
         self.cel = Some((b.serial, self.animator.act(r, b, self.suspension.angle)));
     }
     fn simulate(&mut self, r: &Rig, steps: usize) {
+        // World-space springs must not interpret the entire cached journey
+        // as a single frame of acceleration when the hand approaches.
+        #[cfg(target_os = "linux")]
+        if self.cached.take().is_some() {
+            self.physics = Physics::new(r);
+            self.tails = crate::tails::Tails::new(r);
+        }
         let turn = self.roll();
         let b = &mut self.brain;
         let a = &self.cel.as_ref().unwrap().1;

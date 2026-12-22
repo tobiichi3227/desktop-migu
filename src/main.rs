@@ -4,6 +4,8 @@ mod acting;
 mod audio;
 mod autostart;
 mod brain;
+#[cfg(any(test, target_os = "linux"))]
+mod capture;
 mod company;
 mod contact;
 mod desktop;
@@ -42,6 +44,8 @@ use glam::Vec2;
 use guide::{Card, Guide};
 use lesson::Lesson;
 use pet::Pet;
+#[cfg(target_os = "linux")]
+use pet::ambient;
 use render::{Renderer, View};
 use rig::Rig;
 use settings::Settings;
@@ -96,6 +100,36 @@ impl PaneTarget {
             #[cfg(target_os = "linux")]
             Self::Layer(layer) => desktop::wayland::create_wgpu_surface(instance, layer),
         }
+    }
+    async fn graphics(
+        &self,
+        transparent: bool,
+    ) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> {
+        // An all-backends instance creates an EGL surface even when Vulkan
+        // wins. EGL retains the last wl_display until the instance drops,
+        // which can be long after that pet and its connection went away.
+        #[cfg(target_os = "linux")]
+        if self.is_layer() {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..Default::default()
+            });
+            if let Ok(surface) = self.create_surface(&instance)
+                && let Ok(adapter) = render::adapter(&instance, Some(&surface)).await
+            {
+                return Ok((instance, surface, adapter));
+            }
+        }
+        let instance = desktop::instance(transparent);
+        let surface = self.create_surface(&instance)?;
+        let adapter = render::adapter(&instance, Some(&surface)).await?;
+        #[cfg(target_os = "linux")]
+        let adapter = if transparent && !self.is_layer() {
+            desktop::x11_adapter(&instance, &surface, adapter)?
+        } else {
+            adapter
+        };
+        Ok((instance, surface, adapter))
     }
     fn request_redraw(&self) {
         if let Some(window) = self.winit_window() {
@@ -285,13 +319,25 @@ struct Stage {
     tutorial: Option<Tutorial>,
     output: Option<audio::Output>,
     retry_audio: Instant,
+    audio_until: Instant,
     // She last moved with a window or the hand between two drawings.
     slid: Option<Instant>,
     // Fields drop in order. The graphics driver still talks to the overlay's
     // Wayland connection while it shuts down, so that has to go last.
     #[cfg(target_os = "linux")]
-    _layer: Option<Rc<RefCell<desktop::wayland::Layer>>>,
+    layer: Option<Rc<RefCell<desktop::wayland::Layer>>>,
 }
+#[cfg(target_os = "linux")]
+impl Drop for Stage {
+    fn drop(&mut self) {
+        // The worker shares the graphics queue. Join it before the first
+        // surface or renderer is torn down, including during tutorial exit.
+        if let Some(layer) = &self.layer {
+            layer.borrow_mut().stop_animation();
+        }
+    }
+}
+
 impl Stage {
     /// On the desktop, `lesson` is the ordinary window for the tutorial.
     /// Without a desktop, everything happens in `window`.
@@ -306,10 +352,6 @@ impl Stage {
         #[cfg(target_os = "linux")]
         let layer = desktop.as_ref().and_then(Desktop::layer);
         let transparent = desktop.is_some();
-        let instance = others.first().map_or_else(
-            || desktop::instance(transparent),
-            |first| first.instance.clone(),
-        );
         let home = if let Some(window) = window {
             PaneTarget::Window(window)
         } else {
@@ -329,24 +371,27 @@ impl Stage {
         if transparent {
             home.set_cursor_hittest(false)?;
         }
-        let surface = home.create_surface(&instance)?;
-        let (adapter, device, queue, rig) = if let Some(first) = others.first() {
+        // EGL on Wayland needs an instance per display connection. Vulkan
+        // and ordinary windows can share the device across all pets.
+        let shared = others.first().filter(|first| {
+            !home.is_layer() || first.adapter.get_info().backend == wgpu::Backend::Vulkan
+        });
+        let (instance, surface, adapter, device, queue) = if let Some(first) = shared {
             (
+                first.instance.clone(),
+                home.create_surface(&first.instance)?,
                 first.adapter.clone(),
                 first.renderer.d.clone(),
                 first.renderer.q.clone(),
-                first.rig.clone(),
             )
         } else {
-            let adapter = render::adapter(&instance, Some(&surface)).await?;
-            #[cfg(target_os = "linux")]
-            let adapter = if transparent && !home.is_layer() {
-                desktop::x11_adapter(&instance, &surface, adapter)?
-            } else {
-                adapter
-            };
+            let (instance, surface, adapter) = home.graphics(transparent).await?;
             let (device, queue) = adapter.request_device(&Default::default()).await?;
-            (adapter, device, queue, Rc::new(Rig::load()?))
+            (instance, surface, adapter, device, queue)
+        };
+        let rig = match others.first() {
+            Some(first) => first.rig.clone(),
+            None => Rc::new(Rig::load()?),
         };
         let mut pane = Pane::new(home, surface, &adapter, &device, transparent)?;
         let mut waiting = None;
@@ -413,9 +458,10 @@ impl Stage {
             tutorial,
             output: None,
             retry_audio: start,
+            audio_until: start,
             slid: None,
             #[cfg(target_os = "linux")]
-            _layer: layer,
+            layer,
         })
     }
     fn resize(&mut self) {
@@ -588,6 +634,10 @@ impl Stage {
         }
     }
     fn move_pointer(&mut self, pos: Vec2, t: f32) {
+        let q = self.view.world(pos);
+        if self.pane.is_layer() && self.pet.brain.pointer == Some(q) {
+            return;
+        }
         let gap = t - std::mem::replace(&mut self.seen, t);
         if gap > 0.025
             && let Some(window) = self.pane.winit_window()
@@ -597,7 +647,6 @@ impl Stage {
                 self.pet.moved(&self.rig, q, t - age);
             }
         }
-        let q = self.view.world(pos);
         if self.pet.brain.pointer != Some(q) {
             self.pet.moved(&self.rig, q, t);
         }
@@ -647,11 +696,13 @@ impl Stage {
         } else {
             desktop.cursor()
         };
-        let hit = cursor
-            .is_some_and(|pos| desktop::on_pet(&self.pet.drawing, &self.rig, self.view.world(pos)));
+        let hit = !self.pet.playing_cached()
+            && cursor.is_some_and(|pos| {
+                desktop::on_pet(&self.pet.drawing, &self.rig, self.view.world(pos))
+            });
         // Only layer-shell needs an input region. When we have a global
         // cursor, keep the overlay click-through until it reaches the pet.
-        if self.pane.is_layer() {
+        if self.pane.is_layer() && !self.pet.playing_cached() {
             let click_through = tracking && !desktop.carried && desktop.has_global_cursor() && !hit;
             let regions = if click_through || desktop.fullscreen {
                 None
@@ -699,6 +750,11 @@ impl Stage {
             match event {
                 desktop::Event::Resized => self.resize(),
                 desktop::Event::PointerMoved(pos) => {
+                    // The cached silhouette crossing a stationary hand also
+                    // generates enter/leave. Use KWin's global position here.
+                    if self.pet.playing_cached() {
+                        continue;
+                    }
                     let t = self.start.elapsed().as_secs_f32();
                     if self.fullscreen() || !self.touch.accepts_mouse(t) {
                         continue;
@@ -709,6 +765,9 @@ impl Stage {
                     self.move_pointer(pos, t);
                 }
                 desktop::Event::PointerLeft => {
+                    if self.pet.playing_cached() {
+                        continue;
+                    }
                     let t = self.start.elapsed().as_secs_f32();
                     if !self
                         .desktop
@@ -809,6 +868,15 @@ impl Stage {
     // a window or the hand invalidates the window. An OS repaint always
     // reuses the same drawing.
     fn update(&mut self, now: Instant) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(layer) = &self.layer {
+            let zoom = if self.desktop.is_some() {
+                self.view.scale / (self.pane.dpi() * ambient::SCALE)
+            } else {
+                self.settings.zoom()
+            };
+            layer.borrow_mut().prepare_animation(&self.renderer, zoom);
+        }
         self.pump_platform(now)?;
         let mut slide = self.update_windows(now)?;
         if self.fullscreen() {
@@ -817,6 +885,23 @@ impl Stage {
             }
             self.next = now + Duration::from_millis(300);
             return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if let PaneTarget::Layer(layer) = &self.pane.target {
+            let enabled = layer.borrow().has_animation()
+                && self.leaving.is_none()
+                && self.desktop.as_ref().is_some_and(|d| {
+                    !d.pressed
+                        && !d.carried
+                        && d.has_global_cursor()
+                        && d.cursor().is_none_or(|p| {
+                            let q = self.view.world(p);
+                            !gesture::near(&self.pet.brain, q)
+                                || (self.pet.brain.pointer == Some(q)
+                                    && self.start.elapsed().as_secs_f32() - self.seen > 0.7)
+                        })
+                });
+            self.pet.enable_playback(&self.rig, enabled);
         }
         let previous = self.pet.frame;
         let first = self.next == self.last;
@@ -828,10 +913,20 @@ impl Stage {
         if self.output.as_ref().is_some_and(audio::Output::failed) {
             self.output = None;
         }
-        if self.output.is_none() && now >= self.retry_audio {
-            self.retry_audio = now + Duration::from_secs(5);
+        if self.settings.sound
+            && (!self.pet.playing_cached()
+                || self.pet.voice.playing().is_some()
+                || self.pet.effects.cue.sound().is_some())
+        {
+            self.audio_until = now + Duration::from_millis(500);
+        }
+        if now >= self.audio_until {
+            self.output = None;
+        } else if self.output.is_none() && now >= self.retry_audio {
             self.output = audio::Output::open().ok();
-            self.last = Instant::now();
+            if self.output.is_none() {
+                self.retry_audio = now + Duration::from_secs(5);
+            }
         }
         self.sync_audio();
         self.poll_desktop()?;
@@ -845,7 +940,9 @@ impl Stage {
         let chasing = self
             .slid
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(250));
-        let interval = if self.desktop.is_some() || self.tutorial.is_some() {
+        let interval = if chasing
+            || (!self.pet.playing_cached() && (self.desktop.is_some() || self.tutorial.is_some()))
+        {
             self.pet
                 .until_next()
                 .min(if chasing { 1. / 120. } else { 1. / 60. })
@@ -866,6 +963,23 @@ impl Stage {
         if self.hidden {
             return Ok(());
         }
+        let clear = self.fullscreen();
+        #[cfg(target_os = "linux")]
+        let clear = if let PaneTarget::Layer(layer) = &self.pane.target {
+            let mut layer = layer.borrow_mut();
+            if !clear && let Some(frame) = self.pet.cached {
+                let b = &self.pet.brain;
+                if layer.animate(frame, self.view.screen(Vec2::new(b.x, b.y))) {
+                    return Ok(());
+                }
+                true
+            } else {
+                layer.hide_animation();
+                clear
+            }
+        } else {
+            clear
+        };
         let frame = match self.pane.surface.get_current_texture() {
             Ok(tex) => tex,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
@@ -879,9 +993,9 @@ impl Stage {
         let mut enc = self.renderer.d.create_command_encoder(&Default::default());
         // Clear the overlay once and keep its event loop alive. Hiding the
         // native window can suppress the wake-up when fullscreen ends.
-        if self.fullscreen() {
+        if clear {
             enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Fullscreen pause"),
+                label: Some("Clear desktop overlay"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target,
                     resolve_target: None,

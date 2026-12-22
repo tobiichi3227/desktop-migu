@@ -2,6 +2,7 @@
 //! same wgpu renderer as the X11, Windows and macOS desktop windows, but
 //! Wayland does not let a client position an ordinary window or pass clicks
 //! through it selectively, so the overlay is its own protocol surface.
+mod animation;
 pub mod compositor;
 pub mod input;
 mod kwin;
@@ -271,6 +272,7 @@ pub struct Layer {
     compositor: wl_compositor::WlCompositor,
     viewport: Option<wp_viewport::WpViewport>,
     compositor_ipc: Compositor,
+    animation: Option<animation::Animation>,
     output_global: Option<u32>,
     output_name: String,
     output_origin: Vec2,
@@ -479,6 +481,7 @@ impl Layer {
             compositor,
             viewport,
             compositor_ipc,
+            animation: None,
             output_global,
             output_name,
             output_origin,
@@ -505,6 +508,14 @@ impl Layer {
             window_revision: None,
             pending_events: VecDeque::new(),
         };
+        if matches!(layer.compositor_ipc, Compositor::Kwin(_))
+            && !std::env::args_os().any(|s| s == "--full-physics")
+        {
+            match animation::Animation::new(&layer) {
+                Ok(animation) => layer.animation = Some(animation),
+                Err(error) => eprintln!("Using live desktop animation: {error}"),
+            }
+        }
         layer.refresh_cursor();
         Ok(layer)
     }
@@ -515,6 +526,52 @@ impl Layer {
 
     pub fn dpi(&self) -> f64 {
         self.dpi
+    }
+
+    pub fn prepare_animation(&mut self, renderer: &crate::render::Renderer, zoom: f32) {
+        if let Some(animation) = self.animation.as_mut()
+            && let Err(e) = animation.prepare(renderer, self.dpi, zoom, &self.qh)
+        {
+            eprintln!("Could not prepare desktop animation: {e:#}");
+        }
+    }
+    pub fn stop_animation(&mut self) {
+        self.animation = None;
+    }
+
+    pub fn has_animation(&self) -> bool {
+        self.animation
+            .as_ref()
+            .is_some_and(animation::Animation::ready)
+    }
+
+    // A change of renderer takes effect on the same parent commit as the
+    // GPU clear or paint. Between changes, no GPU presentation is needed.
+    pub fn animate(&mut self, frame: crate::ambient::Frame, origin: Vec2) -> bool {
+        let dpi = self.dpi as f32;
+        let root = origin / dpi;
+        let region = self
+            .cursor()
+            .filter(|&pos| {
+                self.animation
+                    .as_ref()
+                    .is_some_and(|a| a.hit(frame, root, pos / dpi))
+            })
+            .map(|p| [(p.x - dpi, p.y - dpi, p.x + dpi, p.y + dpi)]);
+        self.set_pointer_region(region.as_ref().map(|r| r.as_slice()));
+        let animation = self.animation.as_mut().expect("animation enabled");
+        if animation.show(frame, root) {
+            self.surface.commit();
+            let _ = self.conn.flush();
+            return true;
+        }
+        false
+    }
+
+    pub fn hide_animation(&mut self) {
+        if let Some(animation) = &mut self.animation {
+            animation.hide();
+        }
     }
 
     pub fn raw_handles(&self) -> Result<(NonNull<c_void>, NonNull<c_void>)> {

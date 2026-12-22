@@ -107,6 +107,10 @@ Linux desktop features depend on your compositor.
 | X11 | Requires a compositor and an EWMH-compatible window manager. |
 | Other Wayland sessions | With wlr-layer-shell, Migu plays on the floor and stays clear of space reserved for panels. She can respond to shakes over an empty desktop with pointing device access, but cannot read window positions or global cursor coordinates. Without wlr-layer-shell, she opens in a window. |
 
+On KDE Plasma Wayland, Migu renders her solo animations in the background on first launch. She plays at 20 fps and switches to live 3D when you move the pointer close or pick her up. Her gaze and lip movements can differ slightly during cached playback.
+
+All Migus share `$XDG_CACHE_HOME/net.mercen.migu/animation.shm` (normally under `~/.cache`). The cache uses about 300 MiB at 2× resolution. Migu rebuilds it after an app update or when a larger size or display scale needs more detail, up to 4×. Run `./migu --full-physics` to use live 3D throughout.
+
 On X11, transparent windows can disappear with Mesa’s software Vulkan driver (lavapipe) before version 24.0.2. The app switches to OpenGL automatically in that case. Fedora users need `mesa-libEGL` and `mesa-dri-drivers` for this fallback.
 
 The tray icon appears in panels and shells that support StatusNotifierItem over D-Bus, including Noctalia and Waybar. Migu keeps running even without a tray.

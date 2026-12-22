@@ -1455,6 +1455,7 @@ dependencies = [
  "serde_json",
  "swash",
  "sys-locale",
+ "tempfile",
  "tray-icon",
  "wayland-client",
  "wayland-protocols",

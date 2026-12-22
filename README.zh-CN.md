@@ -108,6 +108,10 @@ Linux 桌面模式在不同合成器上的支持范围不同。
 | X11 | 在带有合成器和 EWMH 窗口管理器的 X11 环境中可用。 |
 | 其他 Wayland | 支持 wlr-layer-shell 时，会在面板预留区域之外的桌面上运行。若有指针设备读取权限，可以在空白桌面上通过晃动鼠标呼唤 Fufu，但无法读取窗口位置和全局鼠标位置，因此她只会在底部活动。没有 wlr-layer-shell 时会以窗口模式打开。 |
 
+在 KDE Plasma Wayland 上首次启动时，应用会在后台预先渲染 Fufu 独自玩耍的动作。动画以每秒 20 帧播放。当你把光标移近她或把她提起时，应用会切换到实时 3D 渲染。使用缓存时，视线和口型可能与实时渲染略有不同。
+
+所有 Fufu 共用 `$XDG_CACHE_HOME/net.mercen.migu/animation.shm`（默认在 `~/.cache` 下）。2 倍分辨率的缓存约占 300 MiB。应用更新后，或因放大角色、提高屏幕缩放比例而需要更高分辨率时，应用会自动重建缓存，最高支持 4 倍分辨率。运行 `./migu --full-physics` 可始终使用实时 3D 渲染。
+
 在 X11 上使用 Mesa 24.0.2 之前的软件 Vulkan 驱动 lavapipe 时，透明窗口可能无法显示，应用会自动切换到 OpenGL。这种情况下 Fedora 还需要 `mesa-libEGL` 和 `mesa-dri-drivers`。
 
 托盘图标显示在支持 StatusNotifierItem D-Bus 的面板或 Shell 中，例如 Noctalia 和 Waybar。即使没有托盘，程序也会继续运行。
